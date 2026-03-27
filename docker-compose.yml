@@ -1,0 +1,110 @@
+version: "3.9"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# kb-rag local infrastructure
+#   • postgres:16 + pgvector  (primary vector + metadata store)
+#   • redis:7-alpine           (cache, task queue, BM25 index persistence)
+#   • chromadb/chroma          (fallback / dev vector store)
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+  # ---------------------------------------------------------------------------
+  # PostgreSQL 16 with pgvector extension
+  # Using the official pgvector image which ships with the extension pre-built.
+  # The init script creates the `vector` and `uuid-ossp` extensions on first run.
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: kb-rag-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-kbrag}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kbragpassword}
+      POSTGRES_DB: ${POSTGRES_DB:-kbrag}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - kb-rag-net
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >
+          pg_isready -U ${POSTGRES_USER:-kbrag} -d ${POSTGRES_DB:-kbrag}
+          && psql -U ${POSTGRES_USER:-kbrag} -d ${POSTGRES_DB:-kbrag}
+          -c "SELECT 1 FROM pg_extension WHERE extname='vector'" | grep -q 1
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ---------------------------------------------------------------------------
+  # Redis 7 (Alpine)
+  # Configured with AOF persistence, a sensible memory cap, and LRU eviction
+  # so the cache degrades gracefully rather than OOMing under load.
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: kb-rag-redis
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - kb-rag-net
+    command: >
+      redis-server
+      --appendonly yes
+      --appendfsync everysec
+      --maxmemory 512mb
+      --maxmemory-policy allkeys-lru
+      --loglevel warning
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ---------------------------------------------------------------------------
+  # ChromaDB (fallback / development vector store)
+  # Runs in persistent mode with a named volume so embeddings survive restarts.
+  # ---------------------------------------------------------------------------
+  chromadb:
+    image: chromadb/chroma:latest
+    container_name: kb-rag-chromadb
+    restart: unless-stopped
+    environment:
+      IS_PERSISTENT: "TRUE"
+      PERSIST_DIRECTORY: /chroma/chroma
+      ANONYMIZED_TELEMETRY: "FALSE"
+      ALLOW_RESET: "TRUE"
+    ports:
+      - "${CHROMA_PORT:-8000}:8000"
+    volumes:
+      - chroma_data:/chroma/chroma
+    networks:
+      - kb-rag-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8000/api/v1/heartbeat || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+
+networks:
+  kb-rag-net:
+    driver: bridge
+    name: kb-rag-net
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  chroma_data:
+    driver: local
